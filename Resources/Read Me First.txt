@@ -50,7 +50,7 @@ USE
    reason it cannot be exported. The app refuses any song it cannot read with
    certainty rather than guess.
 3. Choose where exports go ("Change..."). The default is
-   Desktop/Depot Lift Exports. Each song gets its own new folder; nothing is
+   Desktop/DP32 Exports. Each song gets its own new folder; nothing is
    ever overwritten.
 4. Click "Export All", or select songs and click "Export Selected".
 5. Click "Reveal in Finder" to see the files.

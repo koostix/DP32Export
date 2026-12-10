@@ -33,6 +33,15 @@ public struct MasterFile: Equatable {
     public let path: String
     public let exportName: String
     public let isPrevious: Bool
+    public let size: UInt64
+
+    public init(sourceName: String, path: String, exportName: String, isPrevious: Bool, size: UInt64 = 0) {
+        self.sourceName = sourceName
+        self.path = path
+        self.exportName = exportName
+        self.isPrevious = isPrevious
+        self.size = size
+    }
 }
 
 /// Everything needed to export one song, checked in advance.
@@ -47,6 +56,8 @@ public struct SongPlan: Equatable {
     public let masters: [MasterFile]
     /// Things the owner should know. None of them stops the export.
     public let notes: [String]
+    /// Modification date of edltable.sys, when available.
+    public let modifiedDate: Date?
 
     public var frames: UInt64 { stems.map { $0.frames }.max() ?? 0 }
     public var seconds: Double { Double(frames) / Double(sampleRate) }
@@ -55,6 +66,21 @@ public struct SongPlan: Equatable {
         return "\(bitsPerSample)-bit / \(khz) kHz"
     }
     public var trackText: String { SongPlan.describeTracks(stems) }
+
+    /// Estimated total bytes written for stems, masters, and the export report.
+    public func estimatedExportBytes(padToSongLength: Bool) -> UInt64 {
+        let bytesPerFrame = UInt64(bitsPerSample / 8)
+        let songFrames = frames
+        var total: UInt64 = 4_096 // Export Report.txt overhead
+        for stem in stems {
+            let stemFrames = padToSongLength ? songFrames : stem.frames
+            total += 44 + stemFrames * bytesPerFrame
+        }
+        for master in masters {
+            total += master.size
+        }
+        return total
+    }
 
     static func describeTracks(_ stems: [StemPlan]) -> String {
         let tracks = Array(Set(stems.map { $0.track })).sorted()
@@ -212,28 +238,32 @@ public enum Song {
 
         // Masters: stereo WAVs that are not ZZ clip files. A folder renamed on the Mac no
         // longer matches its master's file name, so the name is not used to find them.
-        var found = [(name: String, previous: Bool)]()
+        var found = [(name: String, previous: Bool, size: UInt64)]()
         for wav in wavNames where !wav.lowercased().hasPrefix("zz") {
             guard let file = try? ReadOnlyFile(path: dir + "/" + wav), let info = try? Wav.info(of: file),
                   info.channels == 2 else { continue }
             let stem = (wav as NSString).deletingPathExtension.lowercased()
-            found.append((wav, stem.hasSuffix("_z")))
+            found.append((wav, stem.hasSuffix("_z"), file.size))
         }
         var masters = [MasterFile]()
         for previous in [false, true] {
             let group = found.filter { $0.previous == previous }
             if group.count == 1 {
                 masters.append(MasterFile(sourceName: group[0].name, path: dir + "/" + group[0].name,
-                                          exportName: name + (previous ? "_z.WAV" : ".WAV"), isPrevious: previous))
+                                          exportName: name + (previous ? "_z.WAV" : ".WAV"), isPrevious: previous,
+                                          size: group[0].size))
             } else if group.count > 1 {
                 note("The folder holds more than one \(previous ? "previous master" : "stereo master"). They are copied under their own names.")
                 for g in group {
-                    masters.append(MasterFile(sourceName: g.name, path: dir + "/" + g.name, exportName: g.name, isPrevious: previous))
+                    masters.append(MasterFile(sourceName: g.name, path: dir + "/" + g.name, exportName: g.name,
+                                              isPrevious: previous, size: g.size))
                 }
             }
         }
 
+        let modifiedDate = (try? FileManager.default.attributesOfItem(atPath: edlPath)[.modificationDate]) as? Date
         return SongPlan(folder: folder, name: name, sampleRate: edl.sampleRate, bitsPerSample: edl.bitsPerSample,
-                        fadeLength: edl.fadeLength, clips: clips, stems: stems, masters: masters, notes: notes)
+                        fadeLength: edl.fadeLength, clips: clips, stems: stems, masters: masters, notes: notes,
+                        modifiedDate: modifiedDate)
     }
 }

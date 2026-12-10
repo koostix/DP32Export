@@ -46,11 +46,11 @@ permission. Allow it.
 ## App
 
 - Finds a mounted DP-32SD on launch and whenever a volume mounts or unmounts.
-- **Open Folder…** adds a song folder, a folder of songs, or a card.
-- Per song: format, length, tracks with audio, and Ready or the reason it cannot
-  be exported.
-- **Export All** / **Export Selected**, with progress, Cancel, and **Reveal in Finder**.
-- Destination defaults to `~/Desktop/Depot Lift Exports/` and is remembered. A song
+- **Open Folder…** or drag-and-drop adds a song folder, a folder of songs, or a card.
+- Search, filter (All / Ready / Not Exported / Refused), and sort songs.
+- **Song Inspector** shows every track, virtual tracks, masters, readable warnings/notes, and an **Audio Preview** player for stereo masters.
+- **Export All** / **Export Selected** / **Export New**, with per-stem progress, disk space checks, Cancel, and **Reveal in Finder**.
+- Destination defaults to `~/Desktop/DP32 Exports/` and is remembered. A song
   is never written into an existing folder: `{song} 2`, `{song} 3` …
 - **Pad every stem to the song length** option (remembered).
 

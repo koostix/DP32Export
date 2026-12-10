@@ -252,4 +252,38 @@ final class ExportTests: XCTestCase {
         XCTAssertNotNil(Card.cardRoot(containing: music.appendingPathComponent("A_SONG/later/not/there")))
         XCTAssertNil(Card.cardRoot(containing: scratch.url))
     }
+
+    func testEstimatedExportBytesExistingFolderAndDiskSpace() throws {
+        let scratch = try Scratch()
+        let folder = try makeSong(scratch, name: "SIZE_TEST")
+        let stereo = wavBytes(testSamples(count: 1_000, seed: 7), channels: 2)
+        try scratch.write(stereo, to: folder.appendingPathComponent("SIZE_TEST.WAV"))
+        let song = try plan(folder)
+        XCTAssertNotNil(song.modifiedDate)
+
+        let expectedUnpadded: UInt64 = 4_096
+            + (44 + 5_480 * 3) + (44 + 5_980 * 3) + (44 + 10_480 * 3)
+            + UInt64(stereo.count)
+        let expectedPadded: UInt64 = 4_096
+            + 3 * (44 + 10_480 * 3)
+            + UInt64(stereo.count)
+        XCTAssertEqual(song.estimatedExportBytes(padToSongLength: false), expectedUnpadded)
+        XCTAssertEqual(song.estimatedExportBytes(padToSongLength: true), expectedPadded)
+
+        let out = scratch.url.appendingPathComponent("exports")
+        XCTAssertNil(Exporter.existingExportFolder(for: "SIZE_TEST", in: out))
+        XCTAssertNotNil(Exporter.availableDiskSpace(at: out.appendingPathComponent("not-yet-created")))
+
+        // Unrelated folder without Export Report.txt is not flagged as an existing export.
+        _ = try scratch.folder("exports/OTHER")
+        XCTAssertNil(Exporter.existingExportFolder(for: "OTHER", in: out))
+
+        var steps = [String]()
+        let result = try Exporter.export(song, to: out, onStep: { label, idx, total in
+            steps.append("\(label):\(idx)/\(total)")
+        })
+        XCTAssertEqual(Exporter.existingExportFolder(for: "SIZE_TEST", in: out)?.standardizedFileURL,
+                       result.folder.standardizedFileURL)
+        XCTAssertEqual(steps, ["TRK01:1/3", "TRK02:2/3", "TRK03:3/3", "SIZE_TEST.WAV:3/3"])
+    }
 }
