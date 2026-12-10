@@ -11,7 +11,7 @@ dp32export — read-only stem export for Tascam DP-32SD songs
 
   dp32export export [<path>] [--song <name>]... [--out <folder>] [--pad]
       Export songs as time-aligned mono WAVs. Each song gets a new folder under
-      <folder> (default: ~/Desktop/Depot Lift Exports). --pad makes every stem
+      <folder> (default: ~/Desktop/DP32 Exports). --pad makes every stem
       as long as the song.
 
   dp32export compare <folder A> <folder B> [--ignore-head <file>=<samples>]... [--max-differences <n>]
