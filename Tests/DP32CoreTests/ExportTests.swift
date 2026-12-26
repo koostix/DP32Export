@@ -286,4 +286,95 @@ final class ExportTests: XCTestCase {
                        result.folder.standardizedFileURL)
         XCTAssertEqual(steps, ["TRK01:1/3", "TRK02:2/3", "TRK03:3/3", "SIZE_TEST.WAV:3/3"])
     }
+
+    func testCustomNamingTrackSelectionLabelsSubfoldersAndReaperProject() throws {
+        let scratch = try Scratch()
+        let folder = try makeSong(scratch, name: "20261224_0001")
+        let stereo = wavBytes(testSamples(count: 2_000, seed: 11), channels: 2)
+        try scratch.write(stereo, to: folder.appendingPathComponent("20261224_0001.WAV"))
+        let song = try plan(folder)
+
+        XCTAssertEqual(Exporter.sanitizeName("  Midnight / Blues: Live.. "), "Midnight Blues Live")
+        XCTAssertEqual(Exporter.sanitizeName(".."), "")
+
+        let trk1 = song.stems[0]
+        let trk3 = song.stems[2]
+        let options = ExportOptions(
+            padToSongLength: false,
+            customSongName: "Midnight / Blues",
+            includedStemIDs: [trk1.id, trk3.id],
+            trackLabels: [trk1.id: "Kick", trk3.id: "Lead:Vox"],
+            stereoPairs: [],
+            includeMasters: true,
+            organizeIntoSubfolders: true,
+            generateReaperProject: true
+        )
+
+        let out = scratch.url.appendingPathComponent("exports")
+        let result = try Exporter.export(song, to: out, options: options)
+        XCTAssertEqual(result.folder.lastPathComponent, "Midnight Blues")
+        XCTAssertEqual(result.stemFiles, ["Midnight Blues_TRK01_Kick.WAV", "Midnight Blues_TRK03_Lead Vox.WAV"])
+        XCTAssertEqual(result.masterFiles, ["Midnight Blues.WAV"])
+        XCTAssertEqual(result.reaperProjectFile, "Midnight Blues.rpp")
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: result.folder.appendingPathComponent("Stems/Midnight Blues_TRK01_Kick.WAV").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: result.folder.appendingPathComponent("Masters/Midnight Blues.WAV").path))
+
+        let rpp = try String(contentsOf: result.folder.appendingPathComponent("Midnight Blues.rpp"), encoding: .utf8)
+        XCTAssertTrue(rpp.contains("SAMPLERATE 48000 1 0"))
+        XCTAssertTrue(rpp.contains("NAME \"TRK01 - Kick\""))
+        XCTAssertTrue(rpp.contains("FILE \"Stems/Midnight Blues_TRK01_Kick.WAV\""))
+        XCTAssertTrue(rpp.contains("FILE \"Masters/Midnight Blues.WAV\""))
+        XCTAssertTrue(rpp.contains("MUTESOLO 1 0 0"))
+
+        // Empty track selection is refused cleanly.
+        XCTAssertThrowsError(try Exporter.export(song, to: out, options: ExportOptions(includedStemIDs: [])))
+    }
+
+    func testStereoPairInterleavingMatchesMonoRenders() throws {
+        let scratch = try Scratch()
+        // Tracks 9 (key 64) and 10 (key 72) form a DP-32SD stereo pair with different lengths.
+        let folder = try makeSong(scratch, name: "STEREO_PAIR") { edl in
+            edl.versions[64] = [[.init(file: 0, length: 5_000)]] // Track 9: 5,480 frames
+            edl.versions[72] = [[.init(file: 1, length: 3_000)]] // Track 10: 3,480 frames
+        }
+        let song = try plan(folder)
+        XCTAssertEqual(song.pairableStereoTracks, [9])
+
+        let trk9 = try XCTUnwrap(song.stems.first { $0.track == 9 })
+        let trk10 = try XCTUnwrap(song.stems.first { $0.track == 10 })
+
+        let outMono = scratch.url.appendingPathComponent("mono")
+        let monoRes = try Exporter.export(song, to: outMono, options: ExportOptions(includedStemIDs: [trk9.id, trk10.id]))
+        let leftMono = try readStem(monoRes.folder.appendingPathComponent("STEREO_PAIR_TRK09.WAV").path)
+        let rightMono = try readStem(monoRes.folder.appendingPathComponent("STEREO_PAIR_TRK10.WAV").path)
+
+        let outStereo = scratch.url.appendingPathComponent("stereo")
+        let stereoRes = try Exporter.export(song, to: outStereo, options: ExportOptions(
+            includedStemIDs: [trk9.id, trk10.id],
+            trackLabels: [trk9.id: "Overheads"],
+            stereoPairs: [9],
+            includeMasters: false
+        ))
+        XCTAssertEqual(stereoRes.stemFiles, ["STEREO_PAIR_TRK09-10_Overheads.WAV"])
+        XCTAssertEqual(stereoRes.masterFiles, [])
+
+        let stereoPath = stereoRes.folder.appendingPathComponent("STEREO_PAIR_TRK09-10_Overheads.WAV").path
+        let file = try ReadOnlyFile(path: stereoPath)
+        let info = try Wav.info(of: file)
+        XCTAssertEqual(info.channels, 2)
+        XCTAssertEqual(info.sampleRate, 48_000)
+        XCTAssertEqual(info.bitsPerSample, 24)
+        XCTAssertEqual(info.frames, 5_480)
+
+        let raw = try file.bytes(at: info.dataOffset, count: Int(info.dataBytes))
+        for i in 0..<Int(info.frames) {
+            let o = 6 * i
+            let l = Int32(raw[o]) | (Int32(raw[o + 1]) << 8) | (Int32(Int8(bitPattern: raw[o + 2])) << 16)
+            let r = Int32(raw[o + 3]) | (Int32(raw[o + 4]) << 8) | (Int32(Int8(bitPattern: raw[o + 5])) << 16)
+            XCTAssertEqual(l, leftMono[i], "left channel mismatch at frame \(i)")
+            let expectedR = i < rightMono.count ? rightMono[i] : 0
+            XCTAssertEqual(r, expectedR, "right channel mismatch at frame \(i)")
+        }
+    }
 }

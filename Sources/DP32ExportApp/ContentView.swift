@@ -214,9 +214,20 @@ struct ContentView: View {
                 Button("Change…") { model.chooseDestination() }
                     .disabled(model.exporting)
                 Spacer()
-                Toggle("Pad every stem to the song length", isOn: $model.padToSongLength)
-                    .disabled(model.exporting)
             }
+            HStack(spacing: 14) {
+                Toggle("Pad stems to song length", isOn: $model.padToSongLength)
+                    .help("Pad shorter stems with trailing silence so every WAV is the exact length of the song.")
+                Toggle("Include masters", isOn: $model.includeMasters)
+                    .help("Copy the song's stereo master WAV(s) alongside the stems.")
+                Toggle("Stems/ & Masters/ folders", isOn: $model.organizeIntoSubfolders)
+                    .help("Organize exported files into Stems/ and Masters/ subfolders.")
+                Toggle("REAPER (.rpp)", isOn: $model.generateReaperProject)
+                    .help("Generate a ready-to-open REAPER project file with all stems time-aligned at 0:00.")
+                Spacer()
+            }
+            .font(.caption)
+            .disabled(model.exporting)
             HStack(spacing: 8) {
                 Text(model.exporting && !model.exportBatchStatus.isEmpty ? model.exportBatchStatus : summary)
                     .foregroundColor(.secondary)
@@ -258,6 +269,7 @@ struct ContentView: View {
 }
 
 struct SongRowView: View {
+    @EnvironmentObject var model: AppModel
     let row: SongRow
     @ObservedObject var preview: AudioPreview
     let reveal: (URL) -> Void
@@ -281,6 +293,13 @@ struct SongRowView: View {
                 HStack(spacing: 6) {
                     Text(row.name)
                         .font(.body.weight(.medium))
+                    let custom = model.resolvedExportName(for: row)
+                    if custom != row.name {
+                        Text("→ \(custom)")
+                            .font(.caption)
+                            .foregroundColor(.accentColor)
+                            .lineLimit(1)
+                    }
                     if let plan = row.plan, !plan.notes.isEmpty {
                         Label("\(plan.notes.count)", systemImage: "exclamationmark.triangle.fill")
                             .font(.caption2)
@@ -493,12 +512,42 @@ struct SongInspectorView: View {
                     .cornerRadius(8)
 
                 case .ready(let plan):
+                    // Export name customization
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Export Name")
+                            .font(.subheadline.weight(.semibold))
+                        HStack(spacing: 6) {
+                            TextField(row.name, text: Binding(
+                                get: { model.customization(for: row.id).customName },
+                                set: { model.setCustomName($0, for: row.id) }
+                            ))
+                            .textFieldStyle(.roundedBorder)
+                            .disabled(model.exporting)
+                            if !model.customization(for: row.id).customName.isEmpty {
+                                Button {
+                                    model.setCustomName("", for: row.id)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundColor(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Reset to original song folder name")
+                            }
+                        }
+                        let resolved = model.resolvedExportName(for: row)
+                        if !model.customization(for: row.id).customName.isEmpty && resolved != model.customization(for: row.id).customName {
+                            Text("Will export as: \(resolved)")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
                     // Metadata summary
                     VStack(alignment: .leading, spacing: 5) {
                         inspectorRow("Format", plan.formatText)
                         inspectorRow("Length", formatDuration(plan.seconds))
-                        inspectorRow("Stems", "\(plan.stems.count)")
-                        inspectorRow("Estimated size", formatByteCount(plan.estimatedExportBytes(padToSongLength: model.padToSongLength)))
+                        inspectorRow("Selected stems", "\(model.includedStemCount(for: row)) of \(plan.stems.count)")
+                        inspectorRow("Estimated size", formatByteCount(plan.estimatedExportBytes(options: model.exportOptions(for: row))))
                         if let date = plan.modifiedDate {
                             inspectorRow("Modified", date.formatted(date: .abbreviated, time: .shortened))
                         }
@@ -526,33 +575,91 @@ struct SongInspectorView: View {
                         .cornerRadius(8)
                     }
 
-                    // Tracks
+                    // Tracks (with selection, custom labels, and stereo pairs)
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Tracks (\(plan.stems.count))")
-                            .font(.subheadline.weight(.semibold))
-                        VStack(spacing: 4) {
+                        HStack(spacing: 8) {
+                            Text("Tracks (\(model.includedStemCount(for: row))/\(plan.stems.count))")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            if !plan.pairableStereoTracks.isEmpty {
+                                let allPaired = Set(plan.pairableStereoTracks).isSubset(of: model.customization(for: row.id).stereoPairs)
+                                Button(allPaired ? "Unpair 9–32" : "Pair 9–32") {
+                                    model.toggleAllStereoPairs(for: row)
+                                }
+                                .buttonStyle(.link)
+                                .font(.caption)
+                                .disabled(model.exporting)
+                                .help("Interleave paired stereo tracks (9/10–31/32) into stereo WAVs")
+                            }
+                            Button("All") { model.setAllStemsIncluded(true, for: row) }
+                                .buttonStyle(.link)
+                                .font(.caption)
+                                .disabled(model.exporting)
+                            Button("None") { model.setAllStemsIncluded(false, for: row) }
+                                .buttonStyle(.link)
+                                .font(.caption)
+                                .disabled(model.exporting)
+                        }
+                        VStack(spacing: 6) {
                             ForEach(plan.stems) { stem in
-                                HStack {
+                                let included = model.isStemIncluded(stem.id, in: row.id)
+                                let isOddPairable = stem.track >= 9 && stem.track % 2 == 1
+                                    && plan.stems.contains(where: { $0.track == stem.track + 1 && $0.virtual == stem.virtual })
+                                let isPairedPartner = stem.track >= 10 && stem.track % 2 == 0
+                                    && model.isStereoPairEnabled(stem.track - 1, in: row.id)
+                                    && included
+                                    && plan.stems.contains(where: { $0.track == stem.track - 1 && $0.virtual == stem.virtual && model.isStemIncluded($0.id, in: row.id) })
+
+                                HStack(spacing: 6) {
+                                    Toggle("", isOn: Binding(
+                                        get: { included },
+                                        set: { model.setStemIncluded($0, stemID: stem.id, in: row.id) }
+                                    ))
+                                    .labelsHidden()
+                                    .disabled(model.exporting)
+
                                     Text(stem.suffix.hasPrefix("_") ? String(stem.suffix.dropFirst()) : stem.suffix)
                                         .font(.system(.caption, design: .monospaced).weight(.medium))
-                                    if stem.suffix.contains("_V") {
-                                        Text("V\(stem.virtual + 1)")
+                                        .foregroundColor(included ? .primary : .secondary)
+                                        .frame(width: 56, alignment: .leading)
+
+                                    if isPairedPartner {
+                                        Text("Paired with TRK\(String(format: "%02d", stem.track - 1))")
                                             .font(.caption2)
-                                            .padding(.horizontal, 4)
-                                            .padding(.vertical, 1)
-                                            .background(Color.accentColor.opacity(0.15))
-                                            .cornerRadius(3)
-                                    }
-                                    Spacer()
-                                    Text("\(stem.clipCount) clip\(stem.clipCount == 1 ? "" : "s")")
+                                            .foregroundColor(.accentColor)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    } else {
+                                        TextField("Label…", text: Binding(
+                                            get: { model.trackLabel(for: stem.id, in: row.id) },
+                                            set: { model.setTrackLabel($0, for: stem.id, in: row.id) }
+                                        ))
+                                        .textFieldStyle(.plain)
                                         .font(.caption)
-                                        .foregroundColor(.secondary)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 2)
+                                        .background(Color(nsColor: .textBackgroundColor).opacity(included ? 1 : 0.4))
+                                        .cornerRadius(4)
+                                        .disabled(!included || model.exporting)
+                                    }
+
+                                    if isOddPairable && included {
+                                        let paired = model.isStereoPairEnabled(stem.track, in: row.id)
+                                        Button(paired ? "Stereo" : "Mono") {
+                                            model.setStereoPair(!paired, oddTrack: stem.track, in: row.id)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                        .tint(paired ? .accentColor : .secondary)
+                                        .disabled(model.exporting)
+                                        .help("Toggle stereo interleaving for tracks \(stem.track) & \(stem.track + 1)")
+                                    }
+
                                     Text(formatDuration(Double(stem.frames) / Double(plan.sampleRate)))
-                                        .font(.system(.caption, design: .monospaced))
+                                        .font(.system(.caption2, design: .monospaced))
                                         .foregroundColor(.secondary)
-                                        .frame(width: 48, alignment: .trailing)
+                                        .frame(width: 42, alignment: .trailing)
                                 }
-                                .padding(.vertical, 2)
+                                .opacity(included ? 1.0 : 0.55)
                             }
                         }
                         .padding(8)

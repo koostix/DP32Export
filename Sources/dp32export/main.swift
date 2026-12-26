@@ -9,10 +9,16 @@ dp32export — read-only stem export for Tascam DP-32SD songs
       of song folders) and whether each can be exported. Without <path>, every
       mounted DP-32SD card is listed.
 
-  dp32export export [<path>] [--song <name>]... [--out <folder>] [--pad]
-      Export songs as time-aligned mono WAVs. Each song gets a new folder under
-      <folder> (default: ~/Desktop/DP32 Exports). --pad makes every stem
-      as long as the song.
+  dp32export export [<path>] [--song <name>]... [--out <folder>] [--name <export-name>]
+                    [--pad] [--pair-stereo] [--no-masters] [--subfolders] [--reaper]
+      Export songs as time-aligned WAVs. Each song gets a new folder under
+      <folder> (default: ~/Desktop/DP32 Exports).
+        --pad           make every stem as long as the song
+        --pair-stereo   interleave paired tracks 9/10–31/32 as stereo WAVs
+        --no-masters    skip copying stereo master WAVs
+        --subfolders    put stems in Stems/ and masters in Masters/
+        --reaper        generate a REAPER project (.rpp) in each export folder
+        --name <name>   custom folder and file prefix (single-song export only)
 
   dp32export compare <folder A> <folder B> [--ignore-head <file>=<samples>]... [--max-differences <n>]
       Compare the _TRK WAVs in A with the files of the same name in B.
@@ -58,11 +64,22 @@ func runExport(_ args: [String]) -> Int32 {
     var names = [String]()
     var out = Exporter.defaultDestination
     var options = ExportOptions()
+    var pairStereo = false
     var i = 0
     while i < args.count {
         let a = args[i]
         if a == "--pad" {
             options.padToSongLength = true
+        } else if a == "--pair-stereo" {
+            pairStereo = true
+        } else if a == "--no-masters" {
+            options.includeMasters = false
+        } else if a == "--subfolders" {
+            options.organizeIntoSubfolders = true
+        } else if a == "--reaper" {
+            options.generateReaperProject = true
+        } else if a == "--name", i + 1 < args.count {
+            i += 1; options.customSongName = args[i]
         } else if a == "--song", i + 1 < args.count {
             i += 1; names.append(args[i])
         } else if a == "--out", i + 1 < args.count {
@@ -79,6 +96,9 @@ func runExport(_ args: [String]) -> Int32 {
         songs = songs.filter { names.contains($0.lastPathComponent) }
         if songs.count != names.count { fail("Not every --song name was found.", code: 3) }
     }
+    if options.customSongName != nil && songs.count > 1 {
+        fail("--name can only be used when exporting a single song.", code: 3)
+    }
     var failures = 0
     for url in songs {
         switch Song.inspect(url) {
@@ -86,9 +106,13 @@ func runExport(_ args: [String]) -> Int32 {
             failures += 1
             print("\(url.lastPathComponent): not exported — \(reason)")
         case .ready(let plan):
+            var songOptions = options
+            if pairStereo {
+                songOptions.stereoPairs = Set(plan.pairableStereoTracks)
+            }
             do {
                 var shown = -1
-                let result = try Exporter.export(plan, to: out, options: options, progress: { fraction in
+                let result = try Exporter.export(plan, to: out, options: songOptions, progress: { fraction in
                     let percent = Int(fraction * 100)
                     if percent / 10 != shown / 10 || shown < 0 {
                         shown = percent
@@ -96,7 +120,8 @@ func runExport(_ args: [String]) -> Int32 {
                     }
                 })
                 FileHandle.standardError.write("\r".data(using: .utf8)!)
-                print("\(plan.name): \(result.stemFiles.count) stems, \(result.masterFiles.count) masters -> \(result.folder.path)")
+                let rpp = result.reaperProjectFile.map { ", \($0)" } ?? ""
+                print("\(plan.name): \(result.stemFiles.count) stems, \(result.masterFiles.count) masters\(rpp) -> \(result.folder.path)")
                 for note in result.notes { print("    note: \(note)") }
             } catch {
                 failures += 1

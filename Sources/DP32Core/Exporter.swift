@@ -3,13 +3,65 @@ import Foundation
 public struct ExportOptions: Equatable {
     /// Make every stem as long as the longest one.
     public var padToSongLength: Bool
-    public init(padToSongLength: Bool = false) { self.padToSongLength = padToSongLength }
+    /// Optional custom name for the exported folder and file prefixes. Nil or blank uses `song.name`.
+    public var customSongName: String?
+    /// Stem IDs to include. Nil means include all stems.
+    public var includedStemIDs: Set<Int>?
+    /// Optional custom track labels keyed by `stem.id` (e.g. "Kick", "Overheads").
+    public var trackLabels: [Int: String]
+    /// Odd track numbers in 9...31 to interleave with `track + 1` as stereo WAVs when both are included.
+    public var stereoPairs: Set<Int>
+    /// Whether to copy stereo master WAVs (`{song}.WAV`, `{song}_z.WAV`).
+    public var includeMasters: Bool
+    /// Whether to place stems in `Stems/` and masters in `Masters/`.
+    public var organizeIntoSubfolders: Bool
+    /// Whether to generate a REAPER project (`.rpp`) referencing the exported stems.
+    public var generateReaperProject: Bool
+
+    public init(padToSongLength: Bool = false,
+                customSongName: String? = nil,
+                includedStemIDs: Set<Int>? = nil,
+                trackLabels: [Int: String] = [:],
+                stereoPairs: Set<Int> = [],
+                includeMasters: Bool = true,
+                organizeIntoSubfolders: Bool = false,
+                generateReaperProject: Bool = false) {
+        self.padToSongLength = padToSongLength
+        self.customSongName = customSongName
+        self.includedStemIDs = includedStemIDs
+        self.trackLabels = trackLabels
+        self.stereoPairs = stereoPairs
+        self.includeMasters = includeMasters
+        self.organizeIntoSubfolders = organizeIntoSubfolders
+        self.generateReaperProject = generateReaperProject
+    }
+}
+
+public struct PlannedOutputStem: Equatable {
+    public let left: StemPlan
+    public let right: StemPlan?
+    public let suffix: String
+    public let label: String?
+    public let frames: UInt64
+    public var channels: Int { right == nil ? 1 : 2 }
+    public var clipCount: Int { left.clipCount + (right?.clipCount ?? 0) }
+}
+
+public struct ExportedStem: Equatable {
+    public let fileName: String
+    public let relativePath: String
+    public let trackDescription: String
+    public let displayName: String
+    public let channels: Int
+    public let frames: UInt64
+    public let clipCount: Int
 }
 
 public struct ExportResult {
     public let folder: URL
     public let stemFiles: [String]
     public let masterFiles: [String]
+    public let reaperProjectFile: String?
     public let notes: [String]
 }
 
@@ -20,6 +72,68 @@ public enum Exporter {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Desktop", isDirectory: true)
             .appendingPathComponent("DP32 Exports", isDirectory: true)
+    }
+
+    /// Sanitizes a user-supplied song or track name so it is safe as a single path component.
+    public static func sanitizeName(_ raw: String) -> String {
+        let forbidden = CharacterSet(charactersIn: "/\\:*?\"<>|\0").union(.controlCharacters)
+        let scalars = raw.unicodeScalars.map { forbidden.contains($0) ? Character(" ") : Character($0) }
+        var cleaned = String(scalars)
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
+        if cleaned == "." || cleaned == ".." { cleaned = "" }
+        return cleaned
+    }
+
+    /// Resolves the effective export folder / prefix name for a song.
+    public static func resolvedSongName(for song: SongPlan, options: ExportOptions) -> String {
+        if let custom = options.customSongName {
+            let cleaned = sanitizeName(custom)
+            if !cleaned.isEmpty { return cleaned }
+        }
+        return song.name
+    }
+
+    /// Resolves the ordered list of mono and paired stereo outputs for `song` under `options`.
+    public static func plannedStems(for song: SongPlan, options: ExportOptions) -> [PlannedOutputStem] {
+        let included = song.stems.filter { stem in
+            guard let allow = options.includedStemIDs else { return true }
+            return allow.contains(stem.id)
+        }
+        var consumed = Set<Int>()
+        var result = [PlannedOutputStem]()
+        for stem in included {
+            if consumed.contains(stem.id) { continue }
+            // Check if this is the odd (left) track of a requested stereo pair in 9...31.
+            if stem.track >= 9, stem.track % 2 == 1, options.stereoPairs.contains(stem.track),
+               let partner = included.first(where: { $0.track == stem.track + 1 && $0.virtual == stem.virtual && !consumed.contains($0.id) }) {
+                consumed.insert(stem.id)
+                consumed.insert(partner.id)
+                var suffix = String(format: "_TRK%02d-%02d", stem.track, partner.track)
+                if stem.suffix.contains("_V") || partner.suffix.contains("_V") {
+                    suffix += "_V\(stem.virtual + 1)"
+                }
+                let rawLabel = options.trackLabels[stem.id] ?? options.trackLabels[partner.id] ?? ""
+                let cleanLabel = sanitizeName(rawLabel)
+                result.append(PlannedOutputStem(
+                    left: stem,
+                    right: partner,
+                    suffix: suffix,
+                    label: cleanLabel.isEmpty ? nil : cleanLabel,
+                    frames: max(stem.frames, partner.frames)))
+            } else {
+                consumed.insert(stem.id)
+                let rawLabel = options.trackLabels[stem.id] ?? ""
+                let cleanLabel = sanitizeName(rawLabel)
+                result.append(PlannedOutputStem(
+                    left: stem,
+                    right: nil,
+                    suffix: stem.suffix,
+                    label: cleanLabel.isEmpty ? nil : cleanLabel,
+                    frames: stem.frames))
+            }
+        }
+        return result
     }
 
     /// Returns the existing exported folder for `songName` inside `destination`, if one already exists.
@@ -118,47 +232,143 @@ public enum Exporter {
     }
 
     /// Exports one song into a new folder under `destination`. `progress` gets 0...1.
-    /// `onStep` reports the current item label and 1-based step index out of total stems.
+    /// `onStep` reports the current item label and 1-based step index out of total output stems.
     /// On failure or cancellation the new folder is removed again.
     public static func export(_ song: SongPlan, to destination: URL, options: ExportOptions = ExportOptions(),
                               progress: (Double) -> Void = { _ in },
                               onStep: (String, Int, Int) -> Void = { _, _, _ in },
                               isCancelled: () -> Bool = { false }) throws -> ExportResult {
         try checkDestination(destination, song: song.folder)
+        let exportName = resolvedSongName(for: song, options: options)
+        let planned = plannedStems(for: song, options: options)
+        guard !planned.isEmpty else {
+            throw Refusal("no tracks are selected to export")
+        }
         let songFrames = song.frames
-        let lengths = song.stems.map { options.padToSongLength ? songFrames : $0.frames }
+        let lengths = planned.map { options.padToSongLength ? songFrames : $0.frames }
         let totalFrames = max(lengths.reduce(0, +), 1)
-        let stemCount = song.stems.count
+        let stemCount = planned.count
 
-        let folder = try makeNewFolder(named: song.name, in: destination)
+        let folder = try makeNewFolder(named: exportName, in: destination)
         do {
+            let stemsDir: URL
+            let mastersDir: URL
+            if options.organizeIntoSubfolders {
+                stemsDir = folder.appendingPathComponent("Stems", isDirectory: true)
+                guard mkdir(stemsDir.path, 0o755) == 0 else {
+                    throw Refusal("could not create Stems subfolder")
+                }
+                if options.includeMasters && !song.masters.isEmpty {
+                    mastersDir = folder.appendingPathComponent("Masters", isDirectory: true)
+                    guard mkdir(mastersDir.path, 0o755) == 0 else {
+                        throw Refusal("could not create Masters subfolder")
+                    }
+                } else {
+                    mastersDir = folder
+                }
+            } else {
+                stemsDir = folder
+                mastersDir = folder
+            }
+
             var done: UInt64 = 0
             var stemFiles = [String]()
-            for (index, (stem, length)) in zip(song.stems, lengths).enumerated() {
-                let fileName = song.name + stem.suffix + ".WAV"
-                let label = stem.suffix.hasPrefix("_") ? String(stem.suffix.dropFirst()) : stem.suffix
-                onStep(label, index + 1, stemCount)
-                try Renderer.render(stem: stem, song: song, to: folder.appendingPathComponent(fileName).path,
-                                    totalFrames: length,
-                                    progress: { frames in
-                                        done += frames
-                                        progress(Double(done) / Double(totalFrames))
-                                    },
-                                    isCancelled: isCancelled)
+            var exportedStems = [ExportedStem]()
+            for (index, (item, length)) in zip(planned, lengths).enumerated() {
+                let labelSuffix = item.label.map { "_" + $0 } ?? ""
+                let fileName = exportName + item.suffix + labelSuffix + ".WAV"
+                let relativePath = options.organizeIntoSubfolders ? "Stems/" + fileName : fileName
+                let stepLabel = item.suffix.hasPrefix("_") ? String(item.suffix.dropFirst()) : item.suffix
+                onStep(stepLabel, index + 1, stemCount)
+
+                let outPath = stemsDir.appendingPathComponent(fileName).path
+                if let right = item.right {
+                    try Renderer.renderStereo(left: item.left, right: right, song: song, to: outPath,
+                                              totalFrames: length,
+                                              progress: { frames in
+                                                  done += frames
+                                                  progress(Double(done) / Double(totalFrames))
+                                              },
+                                              isCancelled: isCancelled)
+                } else {
+                    try Renderer.render(stem: item.left, song: song, to: outPath,
+                                        totalFrames: length,
+                                        progress: { frames in
+                                            done += frames
+                                            progress(Double(done) / Double(totalFrames))
+                                        },
+                                        isCancelled: isCancelled)
+                }
                 stemFiles.append(fileName)
+
+                let trackDesc: String
+                if let right = item.right {
+                    let virt = item.suffix.contains("_V") ? ", virtual track \(item.left.virtual + 1)" : ""
+                    trackDesc = "tracks \(item.left.track)-\(right.track) (stereo)\(virt)"
+                } else {
+                    let virt = item.suffix.contains("_V") ? ", virtual track \(item.left.virtual + 1)" : ""
+                    trackDesc = "track \(item.left.track)\(virt)"
+                }
+                let displayName = item.label.map { "\(stepLabel) - \($0)" } ?? stepLabel
+                exportedStems.append(ExportedStem(
+                    fileName: fileName,
+                    relativePath: relativePath,
+                    trackDescription: trackDesc,
+                    displayName: displayName,
+                    channels: item.channels,
+                    frames: length,
+                    clipCount: item.clipCount))
             }
+
             var masterFiles = [String]()
-            for master in song.masters {
-                onStep(master.exportName, stemCount, stemCount)
-                try copy(from: master.path, to: folder.appendingPathComponent(master.exportName).path, isCancelled: isCancelled)
-                masterFiles.append(master.exportName)
+            var reaperMasters = [(name: String, relativePath: String, frames: UInt64, isPrevious: Bool)]()
+            if options.includeMasters {
+                for master in song.masters {
+                    let outName: String
+                    if exportName != song.name && (master.exportName == song.name + ".WAV" || master.exportName == song.name + "_z.WAV") {
+                        outName = exportName + (master.isPrevious ? "_z.WAV" : ".WAV")
+                    } else {
+                        outName = master.exportName
+                    }
+                    onStep(outName, stemCount, stemCount)
+                    let targetPath = mastersDir.appendingPathComponent(outName).path
+                    try copy(from: master.path, to: targetPath, isCancelled: isCancelled)
+                    masterFiles.append(outName)
+
+                    let masterFrames: UInt64
+                    if let f = try? ReadOnlyFile(path: master.path), let info = try? Wav.info(of: f) {
+                        masterFrames = info.frames
+                    } else {
+                        masterFrames = songFrames
+                    }
+                    let relPath = options.organizeIntoSubfolders ? "Masters/" + outName : outName
+                    reaperMasters.append((outName, relPath, masterFrames, master.isPrevious))
+                }
             }
-            let report = Report.text(song: song, options: options, lengths: lengths, folder: folder)
+
+            var reaperFileName: String? = nil
+            if options.generateReaperProject {
+                let rppName = exportName + ".rpp"
+                let rppContent = ReaperProject.render(
+                    songName: exportName,
+                    sampleRate: song.sampleRate,
+                    stems: exportedStems,
+                    masters: reaperMasters)
+                let rppFile = try NewFile(path: folder.appendingPathComponent(rppName).path)
+                try rppFile.append(Array(rppContent.utf8))
+                try rppFile.finish()
+                reaperFileName = rppName
+            }
+
+            let report = Report.text(song: song, exportName: exportName, options: options,
+                                     stems: exportedStems, masterFiles: masterFiles,
+                                     reaperProjectFile: reaperFileName, folder: folder)
             let reportFile = try NewFile(path: folder.appendingPathComponent(reportName).path)
             try reportFile.append(Array(report.utf8))
             try reportFile.finish()
             progress(1)
-            return ExportResult(folder: folder, stemFiles: stemFiles, masterFiles: masterFiles, notes: song.notes)
+            return ExportResult(folder: folder, stemFiles: stemFiles, masterFiles: masterFiles,
+                                reaperProjectFile: reaperFileName, notes: song.notes)
         } catch {
             try? FileManager.default.removeItem(at: folder)
             throw error

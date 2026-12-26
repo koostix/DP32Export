@@ -49,6 +49,7 @@ permission. Allow it.
 - **Open Folder…** or drag-and-drop adds a song folder, a folder of songs, or a card.
 - Search, filter (All / Ready / Not Exported / Refused), and sort songs.
 - **Song Inspector** shows every track, virtual tracks, masters, readable warnings/notes, and an **Audio Preview** player for stereo masters.
+- **DAW-ready export controls:** custom song export names, per-track include/exclude checkboxes, custom track labels (`_TRK01_Kick.WAV`), stereo pair interleaving for tracks 9/10–31/32 (`_TRK09-10.WAV`), optional `Stems/` & `Masters/` subfolders, optional stereo master copy, and **REAPER (`.rpp`)** project generation.
 - **Export All** / **Export Selected** / **Export New**, with per-stem progress, disk space checks, Cancel, and **Reveal in Finder**.
 - Destination defaults to `~/Desktop/DP32 Exports/` and is remembered. A song
   is never written into an existing folder: `{song} 2`, `{song} 3` …

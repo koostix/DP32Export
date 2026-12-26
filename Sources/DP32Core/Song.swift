@@ -67,17 +67,43 @@ public struct SongPlan: Equatable {
     }
     public var trackText: String { SongPlan.describeTracks(stems) }
 
+    /// Odd track numbers in 9...31 where both track `t` and `t + 1` have audio on the same virtual track.
+    public var pairableStereoTracks: [Int] {
+        var tracksByVirtual = [Int: Set<Int>]()
+        for stem in stems where stem.track >= 9 {
+            tracksByVirtual[stem.virtual, default: []].insert(stem.track)
+        }
+        var pairs = Set<Int>()
+        for tracks in tracksByVirtual.values {
+            for t in stride(from: 9, through: 31, by: 2) {
+                if tracks.contains(t) && tracks.contains(t + 1) {
+                    pairs.insert(t)
+                }
+            }
+        }
+        return pairs.sorted()
+    }
+
     /// Estimated total bytes written for stems, masters, and the export report.
     public func estimatedExportBytes(padToSongLength: Bool) -> UInt64 {
-        let bytesPerFrame = UInt64(bitsPerSample / 8)
+        estimatedExportBytes(options: ExportOptions(padToSongLength: padToSongLength))
+    }
+
+    /// Estimated total bytes written for the given export options.
+    public func estimatedExportBytes(options: ExportOptions) -> UInt64 {
+        let bytesPerSample = UInt64(bitsPerSample / 8)
+        let planned = Exporter.plannedStems(for: self, options: options)
         let songFrames = frames
-        var total: UInt64 = 4_096 // Export Report.txt overhead
-        for stem in stems {
-            let stemFrames = padToSongLength ? songFrames : stem.frames
-            total += 44 + stemFrames * bytesPerFrame
+        var total: UInt64 = 4_096 // Export Report.txt (+ optional .rpp) overhead
+        for item in planned {
+            let itemFrames = options.padToSongLength ? songFrames : item.frames
+            let channels: UInt64 = item.right == nil ? 1 : 2
+            total += 44 + itemFrames * bytesPerSample * channels
         }
-        for master in masters {
-            total += master.size
+        if options.includeMasters {
+            for master in masters {
+                total += master.size
+            }
         }
         return total
     }

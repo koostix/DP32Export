@@ -33,6 +33,13 @@ enum SongSort: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+struct SongCustomization: Equatable {
+    var customName: String = ""
+    var excludedStemIDs: Set<Int> = []
+    var trackLabels: [Int: String] = [:]
+    var stereoPairs: Set<Int> = []
+}
+
 struct SongRow: Identifiable {
     let id: String
     let url: URL
@@ -71,6 +78,17 @@ final class AppModel: ObservableObject {
     @Published var padToSongLength: Bool {
         didSet { UserDefaults.standard.set(padToSongLength, forKey: "padToSongLength") }
     }
+    @Published var includeMasters: Bool {
+        didSet { UserDefaults.standard.set(includeMasters, forKey: "includeMasters") }
+    }
+    @Published var organizeIntoSubfolders: Bool {
+        didSet { UserDefaults.standard.set(organizeIntoSubfolders, forKey: "organizeIntoSubfolders") }
+    }
+    @Published var generateReaperProject: Bool {
+        didSet { UserDefaults.standard.set(generateReaperProject, forKey: "generateReaperProject") }
+    }
+    @Published var customizations: [String: SongCustomization] = [:]
+
     @Published var exporting = false
     @Published var exportBatchStatus = ""
     @Published var message = ""
@@ -88,12 +106,17 @@ final class AppModel: ObservableObject {
     private var observers: [NSObjectProtocol] = []
 
     init() {
-        if let saved = UserDefaults.standard.string(forKey: "destination") {
+        let defaults = UserDefaults.standard
+        if let saved = defaults.string(forKey: "destination") {
             destination = URL(fileURLWithPath: saved, isDirectory: true)
         } else {
             destination = Exporter.defaultDestination
         }
-        padToSongLength = UserDefaults.standard.bool(forKey: "padToSongLength")
+        padToSongLength = defaults.bool(forKey: "padToSongLength")
+        includeMasters = defaults.object(forKey: "includeMasters") == nil ? true : defaults.bool(forKey: "includeMasters")
+        organizeIntoSubfolders = defaults.bool(forKey: "organizeIntoSubfolders")
+        generateReaperProject = defaults.bool(forKey: "generateReaperProject")
+
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
             observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -107,6 +130,121 @@ final class AppModel: ObservableObject {
     deinit {
         for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
     }
+
+    // MARK: - Per-song customization helpers
+
+    func customization(for rowID: String) -> SongCustomization {
+        customizations[rowID] ?? SongCustomization()
+    }
+
+    func setCustomName(_ name: String, for rowID: String) {
+        var c = customization(for: rowID)
+        c.customName = name
+        customizations[rowID] = c
+        if let index = rows.firstIndex(where: { $0.id == rowID }) {
+            let resolved = resolvedExportName(for: rows[index])
+            rows[index].existingExport = Exporter.existingExportFolder(for: resolved, in: destination)
+        }
+    }
+
+    func isStemIncluded(_ stemID: Int, in rowID: String) -> Bool {
+        !customization(for: rowID).excludedStemIDs.contains(stemID)
+    }
+
+    func setStemIncluded(_ included: Bool, stemID: Int, in rowID: String) {
+        var c = customization(for: rowID)
+        if included {
+            c.excludedStemIDs.remove(stemID)
+        } else {
+            c.excludedStemIDs.insert(stemID)
+        }
+        customizations[rowID] = c
+    }
+
+    func setAllStemsIncluded(_ included: Bool, for row: SongRow) {
+        guard let plan = row.plan else { return }
+        var c = customization(for: row.id)
+        if included {
+            c.excludedStemIDs.removeAll()
+        } else {
+            c.excludedStemIDs = Set(plan.stems.map { $0.id })
+        }
+        customizations[row.id] = c
+    }
+
+    func includedStemCount(for row: SongRow) -> Int {
+        guard let plan = row.plan else { return 0 }
+        let excluded = customization(for: row.id).excludedStemIDs
+        return plan.stems.filter { !excluded.contains($0.id) }.count
+    }
+
+    func trackLabel(for stemID: Int, in rowID: String) -> String {
+        customization(for: rowID).trackLabels[stemID] ?? ""
+    }
+
+    func setTrackLabel(_ label: String, for stemID: Int, in rowID: String) {
+        var c = customization(for: rowID)
+        if label.isEmpty {
+            c.trackLabels.removeValue(forKey: stemID)
+        } else {
+            c.trackLabels[stemID] = label
+        }
+        customizations[rowID] = c
+    }
+
+    func isStereoPairEnabled(_ oddTrack: Int, in rowID: String) -> Bool {
+        customization(for: rowID).stereoPairs.contains(oddTrack)
+    }
+
+    func setStereoPair(_ enabled: Bool, oddTrack: Int, in rowID: String) {
+        var c = customization(for: rowID)
+        if enabled {
+            c.stereoPairs.insert(oddTrack)
+        } else {
+            c.stereoPairs.remove(oddTrack)
+        }
+        customizations[rowID] = c
+    }
+
+    func toggleAllStereoPairs(for row: SongRow) {
+        guard let plan = row.plan else { return }
+        let pairable = Set(plan.pairableStereoTracks)
+        guard !pairable.isEmpty else { return }
+        var c = customization(for: row.id)
+        if pairable.isSubset(of: c.stereoPairs) {
+            c.stereoPairs.subtract(pairable)
+        } else {
+            c.stereoPairs.formUnion(pairable)
+        }
+        customizations[row.id] = c
+    }
+
+    func resolvedExportName(for row: SongRow) -> String {
+        let custom = Exporter.sanitizeName(customization(for: row.id).customName)
+        return custom.isEmpty ? row.name : custom
+    }
+
+    func exportOptions(for row: SongRow) -> ExportOptions {
+        let c = customization(for: row.id)
+        let includedIDs: Set<Int>?
+        if let plan = row.plan, !c.excludedStemIDs.isEmpty {
+            includedIDs = Set(plan.stems.map { $0.id }).subtracting(c.excludedStemIDs)
+        } else {
+            includedIDs = nil
+        }
+        return ExportOptions(
+            padToSongLength: padToSongLength,
+            customSongName: c.customName.isEmpty ? nil : c.customName,
+            includedStemIDs: includedIDs,
+            trackLabels: c.trackLabels,
+            stereoPairs: c.stereoPairs,
+            includeMasters: includeMasters,
+            organizeIntoSubfolders: organizeIntoSubfolders,
+            generateReaperProject: generateReaperProject
+        )
+    }
+
+    // MARK: - Filtering, sorting, and disk space
 
     var filteredRows: [SongRow] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -122,8 +260,9 @@ final class AppModel: ObservableObject {
             }
             if !query.isEmpty {
                 let matchesName = row.name.lowercased().contains(query)
+                let matchesCustom = customization(for: row.id).customName.lowercased().contains(query)
                 let matchesSource = row.source.lowercased().contains(query)
-                if !matchesName && !matchesSource { return false }
+                if !matchesName && !matchesCustom && !matchesSource { return false }
             }
             return true
         }
@@ -160,7 +299,8 @@ final class AppModel: ObservableObject {
 
     func estimatedBytes(for chosen: [SongRow]) -> UInt64 {
         chosen.reduce(0) { total, row in
-            total + (row.plan?.estimatedExportBytes(padToSongLength: padToSongLength) ?? 0)
+            guard let plan = row.plan else { return total }
+            return total + plan.estimatedExportBytes(options: exportOptions(for: row))
         }
     }
 
@@ -178,7 +318,8 @@ final class AppModel: ObservableObject {
         let dest = destination
         availableDestinationBytes = Exporter.availableDiskSpace(at: dest)
         for index in rows.indices {
-            rows[index].existingExport = Exporter.existingExportFolder(for: rows[index].name, in: dest)
+            let name = resolvedExportName(for: rows[index])
+            rows[index].existingExport = Exporter.existingExportFolder(for: name, in: dest)
         }
     }
 
@@ -197,11 +338,11 @@ final class AppModel: ObservableObject {
                 if let old = rows.first(where: { $0.id == id }) {
                     var kept = old
                     if case .refused = kept.check { kept.check = .checking }
-                    kept.existingExport = Exporter.existingExportFolder(for: kept.name, in: destination)
+                    kept.existingExport = Exporter.existingExportFolder(for: resolvedExportName(for: kept), in: destination)
                     fresh.append(kept)
                 } else {
                     var row = SongRow(id: id, url: url, source: source)
-                    row.existingExport = Exporter.existingExportFolder(for: row.name, in: destination)
+                    row.existingExport = Exporter.existingExportFolder(for: resolvedExportName(for: row), in: destination)
                     fresh.append(row)
                 }
             }
@@ -314,16 +455,15 @@ final class AppModel: ObservableObject {
         let flag = CancelFlag()
         cancelFlag = flag
         let target = destination
-        let options = ExportOptions(padToSongLength: padToSongLength)
-        var jobs: [(String, SongPlan)] = []
+        var jobs: [(String, SongPlan, ExportOptions)] = []
         for row in chosen {
             guard let plan = row.plan, let index = rows.firstIndex(where: { $0.id == row.id }) else { continue }
             rows[index].export = .waiting
-            jobs.append((row.id, plan))
+            jobs.append((row.id, plan, exportOptions(for: row)))
         }
         let totalJobs = jobs.count
         work.async { [weak self] in
-            for (jobIndex, (id, plan)) in jobs.enumerated() {
+            for (jobIndex, (id, plan, options)) in jobs.enumerated() {
                 func set(_ state: ExportState) {
                     DispatchQueue.main.async {
                         guard let self = self, let index = self.rows.firstIndex(where: { $0.id == id }) else { return }
@@ -331,10 +471,11 @@ final class AppModel: ObservableObject {
                     }
                 }
                 if flag.isCancelled { set(.idle); continue }
+                let displayName = Exporter.resolvedSongName(for: plan, options: options)
                 DispatchQueue.main.async {
                     self?.exportBatchStatus = totalJobs > 1
-                        ? "Exporting \(jobIndex + 1) of \(totalJobs): \(plan.name)"
-                        : "Exporting \(plan.name)…"
+                        ? "Exporting \(jobIndex + 1) of \(totalJobs): \(displayName)"
+                        : "Exporting \(displayName)…"
                 }
                 set(.running(0, "Starting…"))
                 do {
