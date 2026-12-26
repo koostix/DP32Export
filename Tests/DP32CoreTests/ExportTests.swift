@@ -261,12 +261,12 @@ final class ExportTests: XCTestCase {
         let song = try plan(folder)
         XCTAssertNotNil(song.modifiedDate)
 
-        let expectedUnpadded: UInt64 = 4_096
-            + (44 + 5_480 * 3) + (44 + 5_980 * 3) + (44 + 10_480 * 3)
-            + UInt64(stereo.count)
-        let expectedPadded: UInt64 = 4_096
-            + 3 * (44 + 10_480 * 3)
-            + UInt64(stereo.count)
+        let stem1Bytes: UInt64 = 44 + 5_480 * 3
+        let stem2Bytes: UInt64 = 44 + 5_980 * 3
+        let stem3Bytes: UInt64 = 44 + 10_480 * 3
+        let masterBytes = UInt64(stereo.count)
+        let expectedUnpadded: UInt64 = 4_096 + stem1Bytes + stem2Bytes + stem3Bytes + masterBytes
+        let expectedPadded: UInt64 = 4_096 + (3 * stem3Bytes) + masterBytes
         XCTAssertEqual(song.estimatedExportBytes(padToSongLength: false), expectedUnpadded)
         XCTAssertEqual(song.estimatedExportBytes(padToSongLength: true), expectedPadded)
 
